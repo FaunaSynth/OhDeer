@@ -1,0 +1,20 @@
+# Environment and build files
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+build/
+
+# Competition data and everything derived from it (see data/README.md)
+data/raw/
+data/processed/
+data/crops/
+outputs/
+kaggle/oh-deer-support/
+kaggle/ohdeer-tool/
+*.zip
+
+# Model weights (published as release files; `ohdeer weights --download`)
+*.pt
+*.pth
+*.onnx

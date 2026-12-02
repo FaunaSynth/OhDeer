@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ohdeer"
+version = "0.1.0"
+description = "Deer age and antler predictions for trail-camera photos (Snapshot Wisconsin)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+urls = {Homepage = "https://github.com/FaunaSynth/OhDeer", Releases = "https://github.com/FaunaSynth/OhDeer/releases"}
+dependencies = [
+    "torch>=2.1",
+    "torchvision>=0.16",
+    "pillow>=10",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+# The deer detector runs with ONNX Runtime; pick one (they can't be installed together).
+cpu = ["onnxruntime>=1.17"]
+# Current builds use CUDA 13, as current PyTorch does.
+gpu = ["onnxruntime-gpu>=1.23"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ohdeer = "ohdeer.cli:main"
+
+[tool.setuptools]
+# Only the tool is installed; the research code in src/ is not part of the package.
+packages = ["ohdeer"]
+
+[tool.setuptools.package-data]
+ohdeer = ["config.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]

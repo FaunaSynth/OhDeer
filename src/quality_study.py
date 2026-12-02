@@ -1,0 +1,196 @@
+"""Day / night and image-quality flags: measure every labelled photo, then check the flags against
+the model's errors.
+
+    python src/quality_study.py measure   # -> data/processed/quality_measures.csv (~1-2 min)
+    python src/quality_study.py report    # -> reports/competition/quality_flags.md
+
+Measures come from the tool's own code (ohdeer.quality, ohdeer.crop) on the dataset's boxes.
+Errors: out-of-fold cross-validation predictions of the 3-seed ensemble (4,163 photos, every photo
+predicted by models that never saw it), decided exactly as the tool does (seasonal age threshold).
+Thresholds are chosen on these; the 716-photo test split (final check predictions) confirms them once.
+"""
+
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_DIR))
+from ohdeer import crop, exif, quality  # noqa: E402
+from ohdeer.config import load_config  # noqa: E402
+from ohdeer.pipeline import decide  # noqa: E402
+
+MANIFEST = PROJECT_DIR / "data" / "processed" / "manifest.csv"
+OOF = PROJECT_DIR / "kaggle" / "oh-deer-support" / "oof_ensemble_3seeds.csv"
+TEST = PROJECT_DIR / "outputs" / "kaggle" / "final" / "test_predictions.csv"
+MEASURES = PROJECT_DIR / "data" / "processed" / "quality_measures.csv"
+REPORT = PROJECT_DIR / "reports" / "competition" / "quality_flags.md"
+EDGE_MARGIN = 0.005
+
+
+def candidates(image, region, box):
+    """Measures tested but not shipped: share of clipped (>= 250) pixels, box touching the photo border."""
+    left, top, right, bottom = region
+    grey = np.asarray(image.convert("L"), dtype=np.float32)[max(0, top):bottom, max(0, left):right]
+    x, y, w, h = box
+    return {"clipped": round(float((grey >= 250).mean()), 4) if grey.size else 0.0,
+            "at_edge": min(x, y) <= EDGE_MARGIN or max(x + w, y + h) >= 1 - EDGE_MARGIN}
+
+
+def measure_one(row, config):
+    path = PROJECT_DIR / row.image_path
+    box = (row.bbox_origin_x, row.bbox_origin_y, row.bbox_width, row.bbox_height)
+    image, region = crop.deer_crop(path, box, config["crop"], with_region=True)
+    return {"filename": row.filename, "colourfulness": quality.colourfulness(path),
+            **quality.measure(image, region), **candidates(image, region, box),
+            "box_px": round(max(row.bbox_width * row.image_width, row.bbox_height * row.image_height)),
+            "hour": exif.read_metadata(path)["hour"]}
+
+
+def measure():
+    config = load_config()
+    manifest = pd.read_csv(MANIFEST)
+    manifest = manifest[manifest["image_readable"]]
+    with ThreadPoolExecutor(8) as pool:
+        rows = list(pool.map(lambda r: measure_one(r, config), manifest.itertuples()))
+    pd.DataFrame(rows).to_csv(MEASURES, index=False)
+    print(f"wrote {MEASURES.relative_to(PROJECT_DIR)}: {len(rows)} photos")
+
+
+def with_errors(predictions, config):
+    df = predictions.copy()
+    decisions = [decide(r.prob_young, r.prob_antlered, config, r.month) for r in df.itertuples()]
+    df["age_wrong"] = [d["age"] != a for d, a in zip(decisions, df["age_status"])]
+    df["antler_wrong"] = [d["antlers"] != a for d, a in zip(decisions, df["antler_status"])]
+    df["any_wrong"] = df["age_wrong"] | df["antler_wrong"]
+    return df
+
+
+def f1(df, task):
+    label, col = {"age": ("YOUNG", "age_status"), "antler": ("ANTLERED", "antler_status")}[task]
+    truth = df[col] == label
+    pred = truth ^ df[f"{task}_wrong"]
+    tp, fp, fn = (truth & pred).sum(), (~truth & pred).sum(), (truth & ~pred).sum()
+    return 2 * tp / max(2 * tp + fp + fn, 1)
+
+
+def table(df, groups):
+    lines = ["| group | photos | share | age wrong | antler wrong | any wrong | share of all errors |",
+             "|---|---|---|---|---|---|---|"]
+    errors = df["any_wrong"].sum()
+    for name, mask in groups:
+        part = df[mask]
+        lines.append(f"| {name} | {len(part)} | {len(part) / len(df):.1%} | {part['age_wrong'].mean():.1%} | "
+                     f"{part['antler_wrong'].mean():.1%} | {part['any_wrong'].mean():.1%} | "
+                     f"{part['any_wrong'].sum() / max(errors, 1):.1%} |")
+    return lines
+
+
+def flags(df, q):
+    return df["brightness"] > q["overexposed_above"], df["sharpness"] < q["blurred_below"]
+
+
+def flag_groups(df, q):
+    over, blur = flags(df, q)
+    flagged = over | blur
+    return [("all photos", np.ones(len(df), bool)), ("overexposed", over), ("blurred", blur),
+            ("**any flag**", flagged), ("**ok (no flag)**", ~flagged)]
+
+
+def report():
+    config = load_config()
+    measures = pd.read_csv(MEASURES)
+    cv = with_errors(pd.read_csv(OOF), config).merge(measures, on="filename")
+    test = with_errors(pd.read_csv(TEST), config).merge(measures, on="filename")
+    conditions = pd.read_csv(PROJECT_DIR / "data" / "processed" / "image_conditions.csv")
+    q = config["quality"]
+    out = ["# Day / night and image-quality flags", "",
+           "Generated by `src/quality_study.py`. Measures: `ohdeer/quality.py` on the dataset's boxes. Errors: "
+           "out-of-fold CV predictions of the 3-seed ensemble (4,163 photos), decided as the tool does; "
+           "thresholds chosen on these, then confirmed once on the 716-photo test split.", ""]
+
+    # ---- Day / night
+    m = measures.merge(conditions[["filename", "light"]], on="filename", how="left")
+    m["night"] = m["colourfulness"] <= q["night_max_colourfulness"]
+    known = m["light"].notna()
+    agree_crop = (m.loc[known, "night"] == (m.loc[known, "light"] == "infrared")).mean()
+    hours = m.dropna(subset=["hour"])
+    by_hour = hours.groupby("hour")["night"].mean()
+    daytime = hours["hour"].between(10, 15)
+    nighttime = (hours["hour"] >= 22) | (hours["hour"] <= 3)
+    out += ["## Day / night", "",
+            f"Night = photo colourfulness ≤ {q['night_max_colourfulness']} (infrared photos are grey).", "",
+            "| check | result |", "|---|---|",
+            f"| photos | {len(m)} |",
+            f"| night | {m['night'].sum()} ({m['night'].mean():.1%}) |",
+            f"| photos between 0.5 and 5 (near the threshold) | {m['colourfulness'].between(0.5, 5).sum()} |",
+            f"| agrees with the crop-based infrared check (`src/image_conditions.py`) | {agree_crop:.1%} "
+            f"of {known.sum()} |",
+            f"| camera hour 10-15 h called night | {hours.loc[daytime, 'night'].sum()} of {daytime.sum()} |",
+            f"| camera hour 22-3 h called day | {(~hours.loc[nighttime, 'night']).sum()} of {nighttime.sum()} |",
+            "", "Share of night photos by camera hour:", "",
+            "| hour | " + " | ".join(str(int(h)) for h in by_hour.index) + " |",
+            "|---|" + "---|" * len(by_hour),
+            "| night | " + " | ".join(f"{v:.0%}" for v in by_hour.values) + " |", ""]
+
+    # ---- Quality: error rate by decile of each measure (CV)
+    out += ["## Image quality: error rate by measure (CV, 4,163 photos)", "",
+            f"Base rates: age wrong {cv['age_wrong'].mean():.1%}, antler wrong {cv['antler_wrong'].mean():.1%}, "
+            f"any wrong {cv['any_wrong'].mean():.1%}.", ""]
+    for col in ["brightness", "clipped", "sharpness", "box_px"]:
+        edges = np.unique(np.quantile(cv[col], [0, .02, .05, .1, .25, .5, .75, .9, .95, .98, 1]))
+        bins = pd.cut(cv[col], edges, include_lowest=True, duplicates="drop")
+        g = cv.groupby(bins, observed=True).agg(photos=("any_wrong", "size"), age=("age_wrong", "mean"),
+                                                antler=("antler_wrong", "mean"), anyw=("any_wrong", "mean"))
+        out += [f"**{col}**", "", "| range | photos | age wrong | antler wrong | any wrong |", "|---|---|---|---|---|"]
+        out += [f"| {i} | {r.photos} | {r.age:.1%} | {r.antler:.1%} | {r.anyw:.1%} |" for i, r in g.iterrows()]
+        out.append("")
+    edge = cv.groupby("at_edge").agg(photos=("any_wrong", "size"), anyw=("any_wrong", "mean"))
+    out += ["**at_edge** (box within 0.5% of the photo border)", "", "| at edge | photos | any wrong |", "|---|---|---|"]
+    out += [f"| {i} | {r.photos} | {r.anyw:.1%} |" for i, r in edge.iterrows()] + [""]
+
+    # ---- Choosing the thresholds (CV only): round numbers near the extremes above
+    out += ["## Choosing the thresholds (CV only)", "",
+            "Dark deer (lowest brightness) and deer at the photo border have no more errors than average, so "
+            "they are not flagged. The extremes that matter: very bright deer and very low sharpness.", "",
+            "| overexposed: brightness > | blurred: sharpness < | flagged | wrong, flagged | wrong, others | "
+            "errors caught | age F1 others | antler F1 others |", "|---|---|---|---|---|---|---|---|"]
+    for b in (190, 200, 210):
+        for s_ in (80, 100, 150):
+            f = (cv["brightness"] > b) | (cv["sharpness"] < s_)
+            out.append(f"| {b} | {s_} | {f.mean():.1%} | {cv['any_wrong'][f].mean():.1%} | "
+                       f"{cv['any_wrong'][~f].mean():.1%} | {cv['any_wrong'][f].sum() / cv['any_wrong'].sum():.1%} | "
+                       f"{f1(cv[~f], 'age'):.3f} | {f1(cv[~f], 'antler'):.3f} |")
+    over, _ = flags(cv, q)
+    out += ["", f"Chosen: the middle option (brightness > {q['overexposed_above']}, sharpness < {q['blurred_below']}). "
+            f"{(cv.loc[over, 'colourfulness'] <= q['night_max_colourfulness']).mean():.0%} of the overexposed "
+            "deer are in night (infrared) photos: the flash on a deer close to the camera.", ""]
+
+    # ---- Flags at the configured thresholds
+    out += ["## Flags at the chosen thresholds", ""]
+    for name, df in [("CV (4,163 photos, thresholds chosen here)", cv), ("Test split (716 photos, confirmation)", test)]:
+        flagged = ~flag_groups(df, q)[-1][1]
+        out += [f"**{name}**", ""] + table(df, flag_groups(df, q)) + [
+            "", f"F1 on all photos: age {f1(df, 'age'):.3f}, antler {f1(df, 'antler'):.3f}; on photos without a flag: "
+                f"age {f1(df[~flagged], 'age'):.3f}, antler {f1(df[~flagged], 'antler'):.3f}.", ""]
+    # ---- Per split: how stable is the effect?
+    manifest = pd.read_csv(MANIFEST)[["filename", "split"]]
+    out += ["## Per split", "", "| photos | n | flagged | wrong, flagged | wrong, not flagged |", "|---|---|---|---|---|"]
+    for name, df in [("CV, train part", cv[cv.filename.isin(manifest.filename[manifest.split == "train"])]),
+                     ("CV, val part", cv[cv.filename.isin(manifest.filename[manifest.split == "val"])]),
+                     ("test", test)]:
+        f = ~flag_groups(df, q)[-1][1]
+        out.append(f"| {name} | {len(df)} | {f.sum()} | {df['any_wrong'][f].mean():.1%} | {df['any_wrong'][~f].mean():.1%} |")
+    out += ["", "The val part shows a weaker effect (60 flagged photos: one or two errors change the rate by "
+            "2-3 points). The tool's own boxes (detector) give the same flags as the dataset's boxes on 99.9% "
+            "of the validation photos.", ""]
+    REPORT.write_text("\n".join(out), encoding="utf-8")
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    {"measure": measure, "report": report}[sys.argv[1]]()

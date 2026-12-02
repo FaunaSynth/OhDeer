@@ -1,0 +1,54 @@
+{
+  "_note": "Default settings of the ohdeer tool; change them here, not in the code. Classifier: 3-seed ConvNeXt-Tiny ensemble trained on all 4,879 labelled photos for 10 epochs (kaggle/ohdeer_final.py). Crop and thresholds as in the frozen research model (configs/final_model.json).",
+  "model_version": "competition-2026-11-21",
+
+  "crop": {
+    "size": 384,
+    "padding": 0.15,
+    "letterbox_color": [124, 116, 104],
+    "jpeg_roundtrip_quality": 95
+  },
+  "normalise": {"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
+
+  "thresholds": {"age": 0.50, "antler": 0.48},
+  "review_margin": 0.15,
+
+  "age_threshold_out_of_season": 0.90,
+  "_age_threshold_out_of_season_note": "For antlerless deer outside age_reliable_months (October-May), YOUNG needs this probability. There, 15 of the ensemble's 18 young calls at 0.50 were wrong (CV); 0.90 raised CV age F1 0.790 -> 0.799 and, as a one-time check, test age F1 0.780 -> 0.810 with no young deer lost.",
+
+  "age_reliable_months": [6, 7, 8, 9],
+  "_age_reliable_note": "Months in which an antlerless deer's age answer is trusted. Young deer lose their spots by about October; from then until May the model finds 1-2% of them (CV), so ADULT may be a yearling.",
+
+  "fawn_doe_seasons": {
+    "_note": "Seasons of the per-camera fawn:doe ratio. Seasons outside age_reliable_months are reported as 'not estimable' (the model finds 1-2% of young deer there). Measured recall of young deer in June-September on held-out photos: 0.80 (CV models), 0.87 (validation), 0.92 (test, models trained on more data).",
+    "Jun-Sep": [6, 7, 8, 9],
+    "Oct-Dec": [10, 11, 12],
+    "Jan-May": [1, 2, 3, 4, 5]
+  },
+
+  "event_gap_seconds": 60,
+  "_event_gap_note": "Photos from the same camera taken at most this many seconds apart belong to one visit (event).",
+
+  "quality": {
+    "_note": "Label-free flags (ohdeer/quality.py, chosen on CV predictions in reports/competition/quality_flags.md). Night: photo colourfulness <= night_max_colourfulness (infrared photos are grey). Deer region of the 384 px crop: overexposed if its mean grey (0-255) > overexposed_above; blurred if the variance of its Laplacian < blurred_below.",
+    "night_max_colourfulness": 2.0,
+    "overexposed_above": 200,
+    "blurred_below": 100
+  },
+
+  "detector": {
+    "_note": "MegaDetector V6 RT-DETR-c (Apache-2.0 weights) exported to ONNX by src/export_detector.py. A photo counts as showing a deer when an 'animal' detection scores >= deer_threshold; the highest-scoring one is classified.",
+    "file": "MDV6-apa-rtdetr-c.onnx",
+    "sha256": "88a67800b4de5dffb4705126141267b12db5cee44577c271f61337fb99dd9cd6",
+    "deer_threshold": 0.5
+  },
+
+  "weights_url": "https://github.com/FaunaSynth/OhDeer/releases/download/v0.1.0/",
+  "_weights_url_note": "Base URL the weights files are downloaded from when missing (file name appended). The GitHub release v0.1.0 of this repository. Can be overridden with OHDEER_WEIGHTS_URL.",
+
+  "weights": [
+    {"file": "crop384_all_full_s42_fp16.pt", "sha256": "bb885f979e885e7c28b2408116aad52a173315a0b6de1d23c7594dca875b818f"},
+    {"file": "crop384_all_full_s43_fp16.pt", "sha256": "109b8c1ddefb96357e30a2e0bd91506402dd4b93fd380ae4fccfc8e5bac5a322"},
+    {"file": "crop384_all_full_s44_fp16.pt", "sha256": "cfc80a8cd4322ba72453e8d5eaaea3462f4cd2ab164d001450b42e181657bd6d"}
+  ]
+}
